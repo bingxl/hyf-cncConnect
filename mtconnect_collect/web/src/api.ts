@@ -83,6 +83,14 @@ export interface ShiftMachine {
   util_rate: number
   produced: number
   products: ShiftProduct[]
+  /** 班内实际首/末采样时间（秒）与当时的累计件数 */
+  coll_start?: number
+  coll_end?: number
+  start_total?: number
+  end_total?: number
+  /** 起止边界原因：0按时 1软件(采集断档) 2机床(关机/未开机) */
+  start_status?: number
+  end_status?: number
 }
 
 export interface ShiftItem {

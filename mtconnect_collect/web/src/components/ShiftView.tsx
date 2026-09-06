@@ -20,6 +20,32 @@ const renderProducts = (products: ShiftProduct[]): ReactNode =>
     <span style={{ color: '#999' }}>-</span>
   )
 
+/* 边界原因：0按时 1软件(采集断档) 2机床(关机/未开机) */
+const EDGE_TXT: Record<number, string> = {
+  0: '正常',
+  1: '软件·断档',
+  2: '机床·关机',
+}
+
+const hms = (ts?: number): string => (ts ? dayjs.unix(ts).format('HH:mm') : '-')
+const counts = (n?: number): string => (n === undefined || n === null || n < 0 ? '-' : String(n))
+
+/* 起止边界标签：两个小 Tag 分别标注“开始”与“结束”的原因 */
+const renderEdges = (r: ShiftMachine): ReactNode => {
+  const s = r.start_status ?? 0
+  const e = r.end_status ?? 0
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+      <Tag style={{ marginInlineEnd: 0 }} color={s === 0 ? 'green' : s === 2 ? 'red' : 'orange'}>
+        开始·{(EDGE_TXT[s] ?? '正常')}
+      </Tag>
+      <Tag style={{ marginInlineEnd: 0 }} color={e === 0 ? 'green' : e === 2 ? 'red' : 'orange'}>
+        结束·{(EDGE_TXT[e] ?? '正常')}
+      </Tag>
+    </div>
+  )
+}
+
 export default function ShiftView({
   from,
   to,
@@ -140,9 +166,30 @@ export default function ShiftView({
   const columns: {
     title: string
     dataIndex?: string
+    width?: number
     render?: (v: unknown, r: ShiftMachine) => ReactNode
   }[] = [
     { title: '机台', dataIndex: 'machine' },
+    {
+      title: '实际采集时段',
+      render: (_v, r) =>
+        r.coll_start ? (
+          <span title={`${dayjs.unix(r.coll_start).format('YYYY-MM-DD HH:mm')} ~ ${dayjs.unix(r.coll_end ?? 0).format('YYYY-MM-DD HH:mm')}`}>
+            {hms(r.coll_start)} ~ {hms(r.coll_end)}
+          </span>
+        ) : (
+          '-'
+        ),
+    },
+    {
+      title: '起止累计件数',
+      render: (_v, r) => `${counts(r.start_total)} → ${counts(r.end_total)}`,
+    },
+    {
+      title: '边界原因',
+      render: (_v, r) => renderEdges(r),
+      width: 130,
+    },
     {
       title: '加工时长',
       render: (_v, r) => fmtDur(r.mach_sec),

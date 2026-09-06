@@ -537,37 +537,102 @@ struct ShiftMach {
     std::string name;
     long long mach_sec = 0, power_sec = 0, produced = 0;
     std::vector<std::pair<std::string, long long>> products;
+    /* 实际采集窗口与本机台边界原因 */
+    long long coll_start = 0, coll_end = 0; /* 班内首/末采样 ts */
+    long long start_total = -1, end_total = -1; /* 首/末采样时的累计件数 */
+    int start_status = 0, end_status = 0; /* 0按时 1软件(采集断档) 2机床(关机/未开机) */
 };
 
-/* 在 [ws,we) 内按机床聚合：加工/开机时间（相邻样本差）、产量与分产品件数 */
+/* 某机台全区间样本索引（按 ts 升序），用于查边界附近的相邻采样 */
+struct MS {
+    long long ts;
+    const Sample *p;
+};
+
+static const MS *latest_le(const std::vector<MS> &v, long long t)
+{
+    size_t lo = 0, hi = v.size();
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (v[mid].ts <= t) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo == 0 ? nullptr : &v[lo - 1];
+}
+
+static const MS *earliest_ge(const std::vector<MS> &v, long long t)
+{
+    size_t lo = 0, hi = v.size();
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (v[mid].ts < t) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo == v.size() ? nullptr : &v[lo];
+}
+
+/* 班次开始边的实际采集状态：
+   首样本距 ws 在容差(g_power_gap_max)内 = 按时(0)；否则该缺口成因看机台在 ws 前
+   最近一次采样：若为关机(power==0)= 机床未开机/关机(2)；否则(开机却无数据/无记录)
+   = 软件/采集断档(1)。 */
+static int classify_start(const std::vector<MS> &v, long long ws, long long firstTs)
+{
+    if (v.empty() || firstTs - ws <= g_power_gap_max) return 0;
+    const MS *q = latest_le(v, ws);
+    if (q) return q->p->power == 0 ? 2 : 1;
+    return 1;
+}
+
+/* 班次结束边：末样本距 we 在容差内 = 按时(0)；否则看机台在 we 之后最近一次采样，
+   关机 = 机床(2)，否则 = 软件/采集断档(1)。 */
+static int classify_end(const std::vector<MS> &v, long long we, long long lastTs)
+{
+    if (v.empty() || we - lastTs <= g_power_gap_max) return 0;
+    const MS *q = earliest_ge(v, we);
+    if (q) return q->p->power == 0 ? 2 : 1;
+    return 1;
+}
+
+/* 在 [ws,we) 内按机床聚合：加工/开机时间（相邻样本差）、产量与分产品件数，
+   同时记录该机台班内实际首/末采样时间与其累计件数，并判定起止边界原因。 */
 static void shift_aggregate(const SampleSet &ss, const std::string &filter,
                             long long ws, long long we,
+                            const std::map<std::string, std::vector<MS>> &byMach,
                             std::vector<ShiftMach> &machines, ShiftMach *fleet)
 {
     std::map<std::string, long long> machSec, powerSec, produced;
     std::map<std::string, std::map<std::string, long long>> prodByComment;
     std::map<std::string, const Sample *> prevs;
     std::set<std::string> present; /* 窗口内出现过的机床（含纯待机） */
+    std::map<std::string, long long> collStart, collEnd, startTot, endTot;
 
     for (const auto &s : ss.rows) {
         if (s.ts < ws || s.ts >= we) continue;
         if (!filter.empty() && s.machine != filter) continue;
         present.insert(s.machine);
-        const Sample *prev = prevs[s.machine];
+        const std::string &name = s.machine;
+        if (!collStart.count(name)) {
+            collStart[name] = s.ts;
+            startTot[name] = s.part_total;
+        }
+        collEnd[name] = s.ts;
+        endTot[name] = s.part_total;
+
+        const Sample *prev = prevs[name];
         if (prev) {
             long long dt = s.ts - prev->ts;
             if (dt > 0 && dt <= g_power_gap_max) {
-                if (is_machining(*prev)) machSec[s.machine] += dt;
-                if (prev->power != 0) powerSec[s.machine] += dt;
+                if (is_machining(*prev)) machSec[name] += dt;
+                if (prev->power != 0) powerSec[name] += dt;
             }
             if (prev->part_total >= 0 && s.part_total >= 0 &&
                 s.part_total > prev->part_total) {
                 long long inc = s.part_total - prev->part_total;
-                produced[s.machine] += inc;
-                prodByComment[s.machine][prev->comment] += inc;
+                produced[name] += inc;
+                prodByComment[name][prev->comment] += inc;
             }
         }
-        prevs[s.machine] = &s;
+        prevs[name] = &s;
     }
 
     for (const auto &name : present) {
@@ -576,6 +641,15 @@ static void shift_aggregate(const SampleSet &ss, const std::string &filter,
         m.mach_sec = machSec[name];
         m.power_sec = powerSec[name];
         m.produced = produced[name];
+        m.coll_start = collStart[name];
+        m.coll_end = collEnd[name];
+        m.start_total = startTot[name];
+        m.end_total = endTot[name];
+        auto bi = byMach.find(name);
+        if (bi != byMach.end()) {
+            m.start_status = classify_start(bi->second, ws, m.coll_start);
+            m.end_status = classify_end(bi->second, we, m.coll_end);
+        }
         for (const auto &pc : prodByComment[name])
             if (!pc.first.empty() && pc.second > 0)
                 m.products.push_back(pc);
@@ -606,13 +680,20 @@ static std::string api_shifts(const SampleSet &ss, long long from, long long to,
     std::vector<ShiftWin> wins;
     build_shifts(from, to, wins);
 
+    /* 建立 机台 -> 全区间样本(升序) 索引，用于边界原因判定 */
+    std::map<std::string, std::vector<MS>> byMach;
+    for (const auto &s : ss.rows) {
+        if (!machine.empty() && s.machine != machine) continue;
+        byMach[s.machine].push_back(MS{ s.ts, &s });
+    }
+
     std::string o;
     fmt(o, "{\"from\":%lld,\"to\":%lld,\"shifts\":[", from, to);
     bool firstShift = true;
     for (const auto &w : wins) {
         std::vector<ShiftMach> machs;
         ShiftMach fleet;
-        shift_aggregate(ss, machine, w.ws, w.we, machs, &fleet);
+        shift_aggregate(ss, machine, w.ws, w.we, byMach, machs, &fleet);
 
         if (!firstShift) o += ",";
         firstShift = false;
@@ -628,8 +709,13 @@ static std::string api_shifts(const SampleSet &ss, long long from, long long to,
             double util = m.power_sec > 0 ? (double)m.mach_sec / (double)m.power_sec : 0.0;
             if (util > 1.0) util = 1.0;
             fmt(o, "{\"machine\":\"%s\",\"mach_sec\":%lld,\"power_sec\":%lld,"
-                   "\"util_rate\":%.3f,\"produced\":%lld,\"products\":[",
-                m.name.c_str(), m.mach_sec, m.power_sec, util, m.produced);
+                   "\"util_rate\":%.3f,\"produced\":%lld,"
+                   "\"coll_start\":%lld,\"coll_end\":%lld,"
+                   "\"start_total\":%lld,\"end_total\":%lld,"
+                   "\"start_status\":%d,\"end_status\":%d,\"products\":[",
+                m.name.c_str(), m.mach_sec, m.power_sec, util, m.produced,
+                m.coll_start, m.coll_end, m.start_total, m.end_total,
+                m.start_status, m.end_status);
             bool firstP = true;
             for (const auto &p : m.products) {
                 if (!firstP) o += ",";
