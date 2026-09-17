@@ -9,3 +9,9 @@ log/
 # third_party symlink/copies stay out
 # generated sample data
 stats.db
+# monthly sharded sample dbs (stats_YYYYMM.db)
+stats_*.db
+stats.db-wal
+stats.db-shm
+stats_*.db-wal
+stats_*.db-shm

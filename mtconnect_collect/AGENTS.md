@@ -177,6 +177,19 @@ parts (`PRODUCT_SWITCH_PARTS`), and `/state` exposes `product_index` /
   迁移 MySQL 时新增 `db_mysql.cpp` 并在 `db::open()` 分发，upsert 等方言 SQL
   已集中在 `stats_db.cpp`。webserver 每请求独立打开连接（SQLite 单线程编译，
   多线程共享句柄不安全；MySQL 后端可替换为连接池）。
+- **采样按月分库（SQLite）**：`samples` 按“班次月”落到 `stats_YYYYMM.db`
+  （与 `stats.db` 同目录）；`alarms` / `stream_state` 仍在主库 `stats.db`
+  （stream 游标必须全局、报警要跨月保持 active）。
+  - 班次月归属 = `localtime(ts - 08:30)` 所在月份（白班 08:30 起算新班次日），
+    例：9/1 08:00 的数据属 **8 月**→ `stats_202608.db`。
+  - 分库对上层透明：`db::open()` 返回分库门面（`Database`/`Statement`），
+    `mtc_stats` / `webserver` 代码无需感知；写入按参数 ts 路由，
+    带 ts 范围的读按月库顺序串联（同机台仍按 ts 递增），
+    `COUNT/MIN/MAX`、`GROUP BY machine` 跨月合并。
+  - `prune_samples`: 整月早于 cutoff 的月库直接**删文件**，边界月执行 `DELETE`。
+  - 主库中遗留的旧 `samples` 在首次建表（`ensure_stats_schema`）时**一次性迁移**
+    到月库并清空主库表；主库 `shard_months` 表登记已建的月库。
+  - 仅 SQLite 后端分库；MySQL/PostgreSQL 后端保持单库语义。
 - `alarms` 表：报警条件（Fault/Warning/Failed）与急停（EmergencyStop=TRIGGERED）
   由 stream/poll 采集入库，occurrence 以 (machine,item_id,first_ts) 唯一；
   webserver 提供 `/api/alarms/current`（当前报警）与 `/api/alarms/history`
