@@ -10,27 +10,35 @@ import {
 } from '@ant-design/icons'
 import * as echarts from 'echarts'
 import dayjs from 'dayjs'
-import { apiLive, apiSummary, type LiveItem, type SummaryItem } from '../api'
+import { apiLive, apiSettings, apiSummary, type LiveItem, type SummaryItem } from '../api'
 import EChart from '../components/EChart'
 import { execColor, execText, fmtDur, toHours } from '../format'
 
-const RANGE_HOURS = 24
-
 export default function Dashboard() {
+  const [rangeHours, setRangeHours] = useState(24)
   const [summary, setSummary] = useState<SummaryItem[]>([])
   const [live, setLive] = useState<LiveItem[]>([])
   const [loading, setLoading] = useState(true)
   const [nowTs, setNowTs] = useState(() => Math.floor(Date.now() / 1000))
 
+  useEffect(() => {
+    apiSettings()
+      .then((r) => {
+        const it = r.items.find((x) => x.key === 'web.dashboard_range_hours')
+        if (it && typeof it.value === 'number' && it.value > 0) setRangeHours(it.value)
+      })
+      .catch(() => {})
+  }, [])
+
   const load = useCallback(() => {
-    const from = nowTs - RANGE_HOURS * 3600
+    const from = nowTs - rangeHours * 3600
     apiSummary(from, nowTs)
       .then((r) => setSummary(r.items))
       .catch(console.error)
     apiLive()
       .then((r) => setLive(r.items))
       .catch(() => {})
-  }, [nowTs])
+  }, [nowTs, rangeHours])
 
   useEffect(() => {
     setLoading(true)
@@ -149,7 +157,7 @@ export default function Dashboard() {
         <Col xs={12} md={6}>
           <Card>
             <Statistic
-              title={`${RANGE_HOURS}h 总加工时长`}
+              title={`${rangeHours}h 总加工时长`}
               value={totalMach}
               formatter={(v) => fmtDur(Number(v))}
               prefix={<ClockCircleOutlined />}
@@ -161,7 +169,7 @@ export default function Dashboard() {
         </Col>
         <Col xs={12} md={6}>
           <Card>
-            <Statistic title={`${RANGE_HOURS}h 总产量(件)`} value={totalProduced} prefix={<FireOutlined />} />
+            <Statistic title={`${rangeHours}h 总产量(件)`} value={totalProduced} prefix={<FireOutlined />} />
           </Card>
         </Col>
         <Col xs={12} md={6}>
@@ -178,7 +186,7 @@ export default function Dashboard() {
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col xs={24} lg={16}>
           <Card
-            title={`${RANGE_HOURS}h 各机床加工时长与产量`}
+            title={`${rangeHours}h 各机床加工时长与产量`}
             extra={
               <Button size="small" icon={<ReloadOutlined />} onClick={() => setNowTs(Math.floor(Date.now() / 1000))}>
                 刷新
@@ -197,7 +205,7 @@ export default function Dashboard() {
             <div style={{ marginBottom: 8 }}>
               平均利用率 <b>{Math.round(avgUtil * 100)}%</b>
               <span style={{ color: '#888', marginLeft: 8 }}>
-                {dayjs.unix(nowTs - RANGE_HOURS * 3600).format('MM-DD HH:mm')} ~{' '}
+                {dayjs.unix(nowTs - rangeHours * 3600).format('MM-DD HH:mm')} ~{' '}
                 {dayjs.unix(nowTs).format('HH:mm')}
               </span>
             </div>
@@ -220,7 +228,7 @@ export default function Dashboard() {
         </Col>
       </Row>
 
-      <Card title={`${RANGE_HOURS}h 机床汇总表`} style={{ marginTop: 16 }}>
+      <Card title={`${rangeHours}h 机床汇总表`} style={{ marginTop: 16 }}>
         <Table
           rowKey="machine"
           size="small"

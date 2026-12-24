@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <string>
 
 namespace cfg {
@@ -55,6 +56,7 @@ struct Config {
     int web_agent_port = 5000; /* /api/live/current 转发 agent 的端口 */
     std::size_t web_max_rows = 1000000;
     int web_default_bucket_sec = 1800;
+    int web_dashboard_range_hours = 24;
 
     /* FANUC 适配器 */
     int fanuc_connect_timeout_sec = 10;
@@ -66,6 +68,24 @@ struct Config {
     int mazak_scan_delay_ms = 100;
     int mazak_socket_timeout_ms = 3000;
 
+    /* program management (program_service) */
+    bool programs_enabled = true;
+    int programs_port = 8090;
+    std::string programs_db = "programs.db";
+    std::string programs_storage_dir = "data/programs";
+    std::string programs_download_dir = "data/program_downloads";
+    std::string programs_default_sort = "comment"; /* comment | prog_no */
+    int programs_auto_refresh_hours = 24;
+    int programs_refresh_jitter_min = 30;
+    int programs_max_parallel = 2;
+    int programs_page_size = 100;
+    int programs_list_page_size = 100;
+    int programs_chunk_bytes = 8192;
+    int programs_call_delay_ms = 100;
+    bool programs_upload_enabled = false;
+    std::string programs_upload_allowed;
+    long long programs_max_program_bytes = 1048576;
+
     /* 日志 */
     std::string log_dir = "log";
 };
@@ -76,5 +96,12 @@ bool load(Config &c, const std::string &rootHint, std::string *err);
 
 /* 把默认配置写入指定文件 */
 bool save_default(const std::string &path, std::string *err);
+
+/* 按扁平键（如 "programs.download_dir"）替换 config.json 中对应叶子值，
+   values 的值为已转义的 JSON 字面量（如 "\"D:\\dir\""、"24"、"true"）。
+   保留其余内容与格式不变。 */
+bool update_values(const std::string &path,
+                   const std::map<std::string, std::string> &values,
+                   std::string *err);
 
 } // namespace cfg

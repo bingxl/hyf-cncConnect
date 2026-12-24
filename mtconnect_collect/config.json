@@ -1,50 +1,71 @@
-{
-  "agent": {
-    "http_port": 5000,
-    "shdr_base_port": 7878,
-    "agent_dir": "agent",
-    "devices_dir": "devices",
-    "monitor_config_files": false,
-    "buffer_size": 17
-  },
-  "db": {
-    "type": "sqlite",
-    "path": "stats.db",
-    "host": "",
-    "port": 0,
-    "user": "",
-    "password": "",
-    "database": ""
-  },
-  "stats": {
-    "stream_interval_ms": 5000,
-    "poll_interval_sec": 5,
-    "sample_count": 1000,
-    "receive_timeout_ms": 15000,
-    "power_gap_max": 90,
-    "retention_days": 90,
-    "prune_interval_sec": 3600,
-    "alert_url": "",
-    "alert_min": 60
-  },
-  "web": {
-    "port": 8088,
-    "web_root": "web/dist",
-    "agent_port": 5000,
-    "max_rows": 1000000,
-    "default_bucket_sec": 1800
-  },
-  "fanuc": {
-    "connect_timeout_sec": 10,
-    "reconnect_wait_ms": 5000,
-    "scan_delay_ms": 100,
-    "comment_retry_ms": 5000
-  },
-  "mazak": {
-    "scan_delay_ms": 100,
-    "socket_timeout_ms": 3000
-  },
-  "log": {
-    "dir": "log"
-  }
-}
+{
+  "agent": {
+    "http_port": 5000,
+    "shdr_base_port": 7878,
+    "agent_dir": "agent",
+    "devices_dir": "devices",
+    "monitor_config_files": false,
+    "buffer_size": 17
+  },
+  "db": {
+    "type": "sqlite",
+    "path": "stats.db",
+    "host": "",
+    "port": 0,
+    "user": "",
+    "password": "",
+    "database": ""
+  },
+  "stats": {
+    "stream_interval_ms": 5000,
+    "poll_interval_sec": 5,
+    "sample_count": 1000,
+    "receive_timeout_ms": 15000,
+    "power_gap_max": 90,
+    "retention_days": 90,
+    "prune_interval_sec": 3600,
+    "alert_url": "",
+    "alert_min": 60
+  },
+  "web": {
+    "port": 8088,
+    "web_root": "web/dist",
+    "agent_port": 5000,
+    "max_rows": 1000000,
+    "default_bucket_sec": 1800,
+    "dashboard_range_hours": 24
+  },
+  "fanuc": {
+    "connect_timeout_sec": 10,
+    "reconnect_wait_ms": 5000,
+    "scan_delay_ms": 100,
+    "comment_retry_ms": 5000
+  },
+  "mazak": {
+    "scan_delay_ms": 100,
+    "socket_timeout_ms": 3000
+  },
+  "programs": {
+    "enabled": true,
+    "port": 8090,
+    "db": "programs.db",
+    "storage_dir": "data/programs",
+    "download_dir": "data/program_downloads",
+    "default_sort": "comment",
+    "list_page_size": 100,
+    "auto_refresh_hours": 24,
+    "refresh_jitter_min": 30,
+    "max_parallel_machines": 2,
+    "page_size": 100,
+    "chunk_bytes": 8192,
+    "call_delay_ms": 100,
+    "upload": {
+      "enabled": true,
+      "allowed_machines": "ZXJ02,ZXJ04,ZXJ05,ZXJ06,ZXJ07,ZXJ09",
+      "max_program_bytes": 1048576
+    }
+  },
+  "log": {
+    "dir": "log"
+  }
+}

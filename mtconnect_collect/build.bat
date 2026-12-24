@@ -76,7 +76,7 @@ cl /nologo /O2 /EHsc /utf-8 /D WIN32 /D _CRT_SECURE_NO_WARNINGS ^
     /I "%SRC%" /I "%SRC%\fanuc" /I "%FW%" ^
     %COMMON% %SRC%\fanuc\FanucAdapter.cpp %SRC%\fanuc\fanuc_adapter.cpp ^
     /Fe:"%HERE%bin\fanuc_adapter.exe" ^
-    /link "%FW%\Fwlib32.lib" wsock32.lib
+    /link "%FW%\Fwlib32.lib" wsock32.lib ws2_32.lib
 if errorlevel 1 (
     echo [ERROR] fanuc_adapter build failed
     exit /b 1
@@ -139,7 +139,8 @@ if defined MTC_MYSQL_ROOT (
 echo [5/6] Building mtc_stats.exe (x64) ...
 cl /nologo /O2 /EHsc /utf-8 /D _CRT_SECURE_NO_WARNINGS /I "%SQLITE%" /I "%HERE%src" ^
     "%HERE%tools\mtc_stats.cpp" "%HERE%src\config.cpp" ^
-    "%HERE%src\db\db.cpp" "%HERE%src\db\stats_db.cpp" "%HERE%src\db\db_mysql.cpp" ^
+    "%HERE%src\db\db.cpp" "%HERE%src\db\shard.cpp" "%HERE%src\db\shard_migrate.cpp" ^
+    "%HERE%src\db\stats_db.cpp" "%HERE%src\db\db_mysql.cpp" ^
     "%HERE%bin\sqlite3.obj" !MYSQL_CFLAGS! /Fe:"%HERE%bin\mtc_stats.exe" ^
     /link winhttp.lib !MYSQL_LIBS!
 if errorlevel 1 ( echo [ERROR] mtc_stats build failed & exit /b 1 )
@@ -156,10 +157,18 @@ if not exist "%HERE%agent\agent.exe" (
 echo [5.5/6] Building webserver.exe (x64) ...
 cl /nologo /O2 /EHsc /utf-8 /D _CRT_SECURE_NO_WARNINGS /I "%SQLITE%" /I "%HERE%src" ^
     "%HERE%src\webserver\webserver.cpp" "%HERE%src\config.cpp" ^
-    "%HERE%src\db\db.cpp" "%HERE%src\db\stats_db.cpp" "%HERE%src\db\db_mysql.cpp" ^
+    "%HERE%src\db\db.cpp" "%HERE%src\db\shard.cpp" ^
+    "%HERE%src\db\stats_db.cpp" "%HERE%src\db\db_mysql.cpp" ^
     "%HERE%bin\sqlite3.obj" !MYSQL_CFLAGS! /Fe:"%HERE%bin\webserver.exe" ^
     /link winhttp.lib ws2_32.lib !MYSQL_LIBS!
 if errorlevel 1 ( echo [ERROR] webserver build failed & exit /b 1 )
+
+echo [5.55/6] Building program_service.exe (x64) ...
+cl /nologo /O2 /EHsc /utf-8 /D _CRT_SECURE_NO_WARNINGS /I "%SQLITE%" /I "%HERE%src" ^
+    "%HERE%src\programs\program_service.cpp" "%HERE%src\config.cpp" ^
+    "%HERE%bin\sqlite3.obj" /Fe:"%HERE%bin\program_service.exe" ^
+    /link ws2_32.lib
+if errorlevel 1 ( echo [ERROR] program_service build failed & exit /b 1 )
 
 echo [5.6/6] Building mtc_ctl.exe (x64) ...
 cl /nologo /O2 /EHsc /utf-8 /D _CRT_SECURE_NO_WARNINGS /I "%HERE%src" ^
@@ -179,6 +188,7 @@ echo  %HERE%bin\mazak_sim.exe
 echo  %HERE%bin\cnc_sim.exe
 echo  %HERE%bin\cnc_sim_ctl.exe
 echo  %HERE%bin\mtc_stats.exe
+echo  %HERE%bin\program_service.exe
 echo  %HERE%bin\webserver.exe
 echo  %HERE%bin\mtc_ctl.exe
 echo ============================================================

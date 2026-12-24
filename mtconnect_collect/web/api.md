@@ -2,7 +2,7 @@
 
 服务端：`webserver.exe`（C++ / winsock + SQLite），默认端口 **8088**，数据源 `stats.db`
 （由 `mtc_stats stream`（增量）或 `poll`（快照）持续写入）。生产环境同时托管前端构建产物
-（`web/dist/`）。
+（`web/dist/`，`npm run build` 末尾由 `python fix-dist.py` 自动解密为明文）。
 
 **通用约定**
 
@@ -307,7 +307,10 @@ GET /api/*               → API（其余路径若匹配 /api 前缀）
 GET /{path}              → web/dist/{path}（SPA 回退 index.html）
 ```
 
-前端构建产物放入 `web/dist/`，服务端自动托管；开发模式前端走 vite dev（`web/vite.config.ts` 配置 proxy `/api` → `:8088`）。
+前端构建产物由 `npm run build` 输出到 `web/dist/`；本机透明加密会使 Node/Vite 写出的文件在磁盘上
+为密文（webserver 不在白名单，读到密文导致页面乱码），因此 `build` 末尾执行 `python fix-dist.py`
+对 `web/dist/` 内文件做一次“解密读取 → 明文重写”并重建 `index.html`。服务端按 `web.web_root`
+（默认 `web/dist`）自动托管；开发模式前端走 vite dev（`web/vite.config.ts` 配置 proxy `/api` → `:8088`）。
 
 ---
 
@@ -353,3 +356,78 @@ GET /api/alarms/history?from=&to=&machine=
 > 通知：`mtc_stats stream` 第 6/7 个参数为 `alert_url`（http(s) webhook，POST
 > `{"text":"..."}`，兼容钉钉/企业微信机器人格式）和 `alert_min`（持续异常重复告警
 > 间隔，默认 60 分钟）。触发场景：机床离线/恢复、采集服务（agent）断链/恢复。
+
+---
+
+## 10. 系统设置
+
+```
+GET  /api/settings
+POST /api/settings
+```
+
+`GET` 返回 `config_path`、`groups`（分组）与 `items`（元数据 + 当前值）。
+
+`items` 字段：`key` / `label` / `group` / `type`(`string|int|bool|enum|path`) /
+`value` / `writable` / `sensitive` / `hint` / `options?`。
+
+`POST` 请求体：
+
+```json
+{
+  "values": {
+    "programs.download_dir": "data/program_downloads",
+    "programs.default_sort": "comment",
+    "web.dashboard_range_hours": 24
+  },
+  "confirm_sensitive": false
+}
+```
+
+- 仅白名单可写项允许更新；端口、数据库、日志目录等为只读展示。
+- 修改 `sensitive: true` 的上传安全项时必须传 `confirm_sensitive: true`。
+- 写回前自动备份 `config.json.bak`，使用扁平键局部替换，保留其余配置格式。
+- 返回更新后的完整设置对象（同 `GET`）。
+- 下载目录、刷新、列表、统计口径、告警、上传开关为热生效（`program_service` 自动检测 `config.json` 变更并重载）；只读项需重启对应服务。
+
+---
+
+## 11. 程序管理 API 扩展（proxy → program_service）
+
+```
+GET /api/programs?category=zxj&axis=main&sort=comment&q=...&machine=...&path=...&page=...
+```
+
+| 参数 | 取值 | 说明 |
+|------|------|------|
+| category | `zxj` / `zdj` / `other` | 按机床名前缀分类：ZXJ 走芯机、ZDJ 走刀机、其他 |
+| axis | `main` / `back` | 主轴=ZXJ 且 path_no=1，背轴=ZXJ 且 path_no=2 |
+| sort | `comment` / `prog_no` | 默认取 `programs.default_sort`；`comment` 按 `machine,comment_norm,path_no,prog_no` 排序，使同机床同注释相邻 |
+
+下载程序归档路径由 `programs.download_dir` 指定：
+
+```
+<download_dir>/zdj/<ZDJ机床名>/O<程序号>
+<download_dir>/zxj/<ZXJ机床名>/主轴|背轴/O<程序号>
+<download_dir>/other/<机床名>/路径<N>/O<程序号>
+```
+
+**服务端下载与打开所在文件夹**
+
+- `POST /api/programs/download` `{"machine":"ZXJ03","path":1,"prog_no":106}` → `{"job_id":N}`；
+  任务完成后 `progress` 为 `{"file_id":N,"sha256":"...","size":N,"path":"<落盘路径>"}`，
+  文件只在服务端落盘到上述 `<programs.download_dir>` 分类路径，**不再触发浏览器下载**。
+- `POST /api/programs/reveal` `{"file_id":N}` → `{"file_id":N,"folder":"...","path":"..."}`：
+  program_service 在服务器本机执行 `explorer.exe /select,<文件路径>`，打开下载文件所在文件夹并选中该文件；
+  文件不存在返回 404，无法启动资源管理器返回 500。
+- `GET /api/programs/files/:id` 仍保留为直接下载接口（`Content-Disposition: attachment`），供脚本/调试使用，Web 界面不再调用。
+
+**缓存程序列表与上传来源**
+
+- `GET /api/programs/cached` → `{"items":[{"id","machine","path_no","path_label","prog_no","name","size","sha256","fetched_ts","exists"}]}`：
+  返回 `files` 表中每个 `(machine,path_no,prog_no)` 最新一条记录（最多 500 条），供前端「上传到机床 → 从已缓存程序选择」下拉使用；`exists` 表示 `files.storage_path` 指向的文件在服务器磁盘上是否仍存在。
+- `POST /api/programs/upload/prepare` 支持两种来源（二选一）：
+  - 本地文件：`{"machine","path","prog_no","content_hex":"<hex>"}`；
+  - 已缓存程序：`{"machine","path","prog_no","file_id":N}`，服务端按 `files.storage_path` 读取文件内容（不依赖浏览器传输字节）。
+  - 校验：不得含 NUL 或控制字符、大小不超过 `max_program_bytes`、目标机台须在上传白名单且处于安全状态（非运行、无急停、无报警、非 MDI 模式）；程序内容会规范化为 FOCAS 下载格式（LF 换行 + `Oxxxx` 程序号行 + `%` 结尾，缺失时自动补齐，内容程序号与目标冲突返回 400）；返回一次性 token 与规范化后内容的 SHA-256。
+

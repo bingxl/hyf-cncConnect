@@ -85,6 +85,10 @@ public:
   
   /* Stop server */
 
+  /* Optional hook called every loop even when no SHDR clients are connected
+     (used by the FANUC adapter for the local program-control channel). */
+  virtual void pollBackground() {}
+
   /* Pure virtual method to get the data from the device. */
   virtual void gatherDeviceData() = 0;
 

@@ -39,6 +39,8 @@
 #include "condition_list.hpp"
 #include "service.hpp"
 #include "Fwlib32.h"
+#include <string>
+#include <cstdint>
 
 #define MAX_MACROS 32
 #define MAX_PMC 32
@@ -152,6 +154,14 @@ protected:
   short mAxisCount, mSpindleCount;
   ConditionList mActiveConditions;
 
+  /* Local program-control channel (127.0.0.1:shdr_port+1000). */
+  intptr_t mProgListen;
+  std::string mProgBuf;
+  bool mProgInit;
+  void initProgramControl();
+  void closeProgramControl();
+  std::string handleProgramCommand(const std::string &line);
+
 protected:
   void connect();
   void configure();
@@ -190,6 +200,7 @@ public:
   virtual void start();
   virtual void stop();
   
+  virtual void pollBackground();
   virtual void gatherDeviceData();
 };
 

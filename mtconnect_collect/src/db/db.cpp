@@ -14,6 +14,7 @@
  * 避免扫描文件系统；读查询若带 ts 范围则直接按月键推算。
  */
 #include "db/db.hpp"
+#include "db/shard.hpp"
 
 #include <sqlite3.h>
 
@@ -31,9 +32,6 @@
 
 namespace db {
 namespace {
-
-/* 班次日偏移：08:30 */
-const long long kShiftOffsetSec = 8 * 3600 + 30 * 60;
 
 const char *kShardIndexTable =
     "CREATE TABLE IF NOT EXISTS shard_months("
@@ -71,64 +69,6 @@ bool file_exists(const std::string &p)
     if (!f) return false;
     fclose(f);
     return true;
-}
-
-/* 班次月键 "YYYYMM"：localtime(ts - 08:30) 的月份 */
-std::string shift_month_key(long long ts)
-{
-    time_t t = (time_t)(ts - kShiftOffsetSec);
-    struct tm lt;
-    localtime_s(&lt, &t);
-    char b[16];
-    _snprintf(b, sizeof(b), "%04d%02d", lt.tm_year + 1900, lt.tm_mon + 1);
-    return b;
-}
-
-long long local_ts(int y, int mo, int d, int h, int mi)
-{
-    struct tm t = {};
-    t.tm_year = y - 1900;
-    t.tm_mon = mo - 1;
-    t.tm_mday = d;
-    t.tm_hour = h;
-    t.tm_min = mi;
-    t.tm_isdst = -1;
-    return (long long)mktime(&t);
-}
-
-/* 月库覆盖的 ts 半开区间 [start,end)（含 08:30 偏移） */
-void month_bounds(const std::string &ym, long long *start, long long *end)
-{
-    int y = atoi(ym.substr(0, 4).c_str());
-    int m = atoi(ym.substr(4, 2).c_str());
-    if (start) *start = local_ts(y, m, 1, 8, 30);
-    if (end)
-        *end = (m == 12) ? local_ts(y + 1, 1, 1, 8, 30) : local_ts(y, m + 1, 1, 8, 30);
-}
-
-std::string month_key_next(const std::string &ym)
-{
-    int y = atoi(ym.substr(0, 4).c_str());
-    int m = atoi(ym.substr(4, 2).c_str());
-    if (++m > 12) { m = 1; y++; }
-    char b[16];
-    _snprintf(b, sizeof(b), "%04d%02d", y, m);
-    return b;
-}
-
-std::string path_dir(const std::string &p)
-{
-    size_t s = p.find_last_of("\\/");
-    return s == std::string::npos ? std::string() : p.substr(0, s + 1);
-}
-
-std::string path_stem(const std::string &p)
-{
-    size_t s = p.find_last_of("\\/");
-    std::string base = (s == std::string::npos) ? p : p.substr(s + 1);
-    size_t d = base.find_last_of('.');
-    if (d != std::string::npos) base = base.substr(0, d);
-    return base;
 }
 
 /* ---------------- SQLite 单连接（主库 / 月库通用） ---------------- */
@@ -185,7 +125,10 @@ private:
 
 class SqliteDatabase : public Database {
 public:
-    explicit SqliteDatabase(sqlite3 *conn) : conn_(conn) {}
+    explicit SqliteDatabase(sqlite3 *conn) : conn_(conn)
+    {
+        if (conn_) sqlite3_busy_timeout(conn_, 5000);
+    }
     ~SqliteDatabase() override
     {
         if (conn_) sqlite3_close(conn_);
@@ -459,7 +402,11 @@ public:
                 if (st->step()) rows = st->column_int64(0);
         }
         months_.erase(ym); /* 关闭连接 */
-        std::remove(month_path(ym).c_str());
+        if (std::remove(month_path(ym).c_str()) != 0 && file_exists(month_path(ym))) {
+            err_ = "cannot remove month db (still open?): " + month_path(ym);
+            if (rowsOut) *rowsOut = 0;
+            return; /* keep shard_months index so the file is not orphaned */
+        }
         if (auto st = main_->prepare("DELETE FROM shard_months WHERE ym=?1;")) {
             st->bind_text(1, ym);
             st->step();
@@ -514,15 +461,16 @@ private:
         std::map<std::string, std::unique_ptr<Statement>> ins;
         std::vector<std::string> began;
         bool any = false;
+        bool failed = false;
         while (st->step()) {
             const long long ts = st->column_int64(0);
             const std::string ym = shift_month_key(ts);
             SqliteDatabase *m = month_db(ym, true);
-            if (!m) continue;
+            if (!m) { failed = true; break; }
             auto it = ins.find(ym);
             if (it == ins.end()) {
                 auto s2 = m->prepare(kSampleUpsertSql);
-                if (!s2) continue;
+                if (!s2) { failed = true; break; }
                 m->begin();
                 began.push_back(ym);
                 it = ins.emplace(ym, std::move(s2)).first;
@@ -539,7 +487,15 @@ private:
             w->bind_int64(8, st->column_int64(7));
             w->bind_int(9, st->column_is_null(8) ? -1 : st->column_int(8));
             w->step();
+            if (!w->ok()) { failed = true; break; }
             any = true;
+        }
+        if (failed) {
+            for (const auto &ym : began) {
+                if (SqliteDatabase *m = month_db(ym, false)) m->rollback();
+            }
+            err_ = "auto shard migration failed; main samples kept";
+            return; /* migrated_ stays false; caller can retry after fixing */
         }
         for (const auto &ym : began) {
             if (SqliteDatabase *m = month_db(ym, false)) m->commit();

@@ -20,6 +20,8 @@
 #include <cctype>
 #include <ctime>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <map>
@@ -39,8 +41,9 @@ const size_t MAX_HTTP = 65536;
 const int SAMPLE_INTERVAL_DEFAULT = 10;
 /* 以下由 config.json 覆盖（web.max_rows / stats.power_gap_max / web.default_bucket_sec） */
 static size_t g_max_rows = 1000000;
-static long long g_power_gap_max = 90;
-static int g_default_bucket_sec = 1800;
+static std::atomic<long long> g_power_gap_max{90};
+static std::atomic<int> g_default_bucket_sec{1800};
+static std::mutex g_settings_mu;
 
 /* ---------- small string helpers ---------- */
 std::string url_decode(const std::string &src)
@@ -153,7 +156,7 @@ static long long mach_sec_range(const SampleSet &ss, const std::string &machine)
     for (const auto &s : ss.rows) {
         if (!machine.empty() && s.machine != machine) continue;
         if (prev && is_machining(*prev) && s.ts > prev->ts &&
-            s.ts - prev->ts <= g_power_gap_max)
+            s.ts - prev->ts <= g_power_gap_max.load())
             total += s.ts - prev->ts;
         prev = &s;
     }
@@ -168,7 +171,7 @@ static long long power_sec_range(const SampleSet &ss, const std::string &machine
     for (const auto &s : ss.rows) {
         if (!machine.empty() && s.machine != machine) continue;
         if (prev && prev->power != 0 && s.ts > prev->ts &&
-            s.ts - prev->ts <= g_power_gap_max)
+            s.ts - prev->ts <= g_power_gap_max.load())
             total += s.ts - prev->ts;
         prev = &s;
     }
@@ -321,7 +324,7 @@ std::string api_machining(const SampleSet &ss, int bucket, const std::string &ma
         scnts[b]++;
         if (is_machining(s)) cnts[b]++;
         const Sample *prev = prevs[s.machine];
-        if (prev && s.ts > prev->ts && s.ts - prev->ts <= g_power_gap_max) {
+        if (prev && s.ts > prev->ts && s.ts - prev->ts <= g_power_gap_max.load()) {
             long long t0 = prev->ts, t1 = s.ts;
             for (long long bb = (t0 / bucket) * bucket; bb < t1; bb += bucket) {
                 long long lo = bb > t0 ? bb : t0;
@@ -418,7 +421,7 @@ std::string api_products(const SampleSet &ss, const std::string &label,
         const Sample *prev = prevs[s.machine];
         if (prev) {
             if (is_machining(*prev) && s.ts > prev->ts &&
-                s.ts - prev->ts <= g_power_gap_max) {
+                s.ts - prev->ts <= g_power_gap_max.load()) {
                 for (auto &p : list)
                     if (p.comment == prev->comment) {
                         p.mach_sec += s.ts - prev->ts;
@@ -577,7 +580,7 @@ static const MS *earliest_ge(const std::vector<MS> &v, long long t)
    = 软件/采集断档(1)。 */
 static int classify_start(const std::vector<MS> &v, long long ws, long long firstTs)
 {
-    if (v.empty() || firstTs - ws <= g_power_gap_max) return 0;
+    if (v.empty() || firstTs - ws <= g_power_gap_max.load()) return 0;
     const MS *q = latest_le(v, ws);
     if (q) return q->p->power == 0 ? 2 : 1;
     return 1;
@@ -587,7 +590,7 @@ static int classify_start(const std::vector<MS> &v, long long ws, long long firs
    关机 = 机床(2)，否则 = 软件/采集断档(1)。 */
 static int classify_end(const std::vector<MS> &v, long long we, long long lastTs)
 {
-    if (v.empty() || we - lastTs <= g_power_gap_max) return 0;
+    if (v.empty() || we - lastTs <= g_power_gap_max.load()) return 0;
     const MS *q = earliest_ge(v, we);
     if (q) return q->p->power == 0 ? 2 : 1;
     return 1;
@@ -621,7 +624,7 @@ static void shift_aggregate(const SampleSet &ss, const std::string &filter,
         const Sample *prev = prevs[name];
         if (prev) {
             long long dt = s.ts - prev->ts;
-            if (dt > 0 && dt <= g_power_gap_max) {
+            if (dt > 0 && dt <= g_power_gap_max.load()) {
                 if (is_machining(*prev)) machSec[name] += dt;
                 if (prev->power != 0) powerSec[name] += dt;
             }
@@ -870,7 +873,7 @@ public:
             "Content-Type: %s\r\n"
             "Content-Length: %lld\r\n"
             "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
             "Access-Control-Allow-Headers: Content-Type\r\n"
             "Cache-Control: no-cache\r\n"
             "Connection: close\r\n"
@@ -938,12 +941,386 @@ void serve_file(Response &r, const std::string &web_root, const std::string &pat
 struct ServerConfig {
     db::Config dbcfg;
     int agent_port = 5000;
+    int program_port = 8090;
     std::string web_root = "web/dist";
 };
 
+/* Forward /api/programs/* to the loopback program service. */
+void proxy_programs(Response &r, const ServerConfig &cfg, const std::string &method,
+                    const std::string &path, const std::string &query,
+                    const std::string &body)
+{
+    std::wstring wmethod(method.begin(), method.end());
+    std::string target = path + (query.empty() ? "" : "?" + query);
+    std::wstring wtarget(target.begin(), target.end());
+    HINTERNET ses = WinHttpOpen(L"mtc-webserver/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) { r.send_error(503, "program service unavailable"); return; }
+    WinHttpSetTimeouts(ses, 3000, 3000, 30000, 60000);
+    HINTERNET con = WinHttpConnect(ses, L"127.0.0.1", (INTERNET_PORT)cfg.program_port, 0);
+    if (!con) { WinHttpCloseHandle(ses); r.send_error(503, "program service unavailable"); return; }
+    HINTERNET req = WinHttpOpenRequest(con, wmethod.c_str(), wtarget.c_str(), nullptr,
+                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+    if (!req) { WinHttpCloseHandle(con); WinHttpCloseHandle(ses); r.send_error(503, "program service unavailable"); return; }
+    const wchar_t *hdr = L"Content-Type: application/json\r\n";
+    BOOL ok = WinHttpSendRequest(req, hdr, (DWORD)-1L,
+                                 body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(),
+                                 (DWORD)body.size(), (DWORD)body.size(), 0);
+    if (ok) ok = WinHttpReceiveResponse(req, nullptr);
+    if (!ok) {
+        WinHttpCloseHandle(req); WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
+        r.send_error(503, "program service unavailable");
+        return;
+    }
+    DWORD status = 200, sl = sizeof(status);
+    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sl, WINHTTP_NO_HEADER_INDEX);
+    std::string ctype = "application/json; charset=utf-8";
+    wchar_t ctbuf[256]; DWORD ctl = sizeof(ctbuf);
+    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
+                            ctbuf, &ctl, WINHTTP_NO_HEADER_INDEX)) {
+        char tmp[256]; WideCharToMultiByte(CP_UTF8, 0, ctbuf, -1, tmp, sizeof(tmp), nullptr, nullptr);
+        ctype = tmp;
+    }
+    std::string resp;
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
+        std::string chunk(avail, '\0');
+        DWORD got = 0;
+        if (!WinHttpReadData(req, &chunk[0], avail, &got) || got == 0) break;
+        resp.append(chunk.data(), got);
+    }
+    WinHttpCloseHandle(req); WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
+    r.send_head((int)status, ctype.c_str(), (long long)resp.size());
+    if (!resp.empty()) r.send_all(resp.data(), (int)resp.size());
+}
+
+/* ---------- settings API ---------- */
+
+struct JVal {
+    std::string kind; /* object | string | number | bool | null */
+    std::string s;
+    long long num = 0;
+    bool b = false;
+    std::map<std::string, JVal> obj;
+};
+
+void jskip(const std::string &t, size_t &p)
+{
+    while (p < t.size() && (t[p] == ' ' || t[p] == '\t' || t[p] == '\r' || t[p] == '\n')) p++;
+}
+
+std::string jparse_str(const std::string &t, size_t &p)
+{
+    std::string out;
+    if (p >= t.size() || t[p] != '"') return out;
+    p++;
+    while (p < t.size() && t[p] != '"') {
+        if (t[p] == '\\' && p + 1 < t.size()) {
+            p++;
+            switch (t[p]) {
+            case 'n': out += '\n'; break;
+            case 't': out += '\t'; break;
+            case 'r': out += '\r'; break;
+            case 'u': for (int i = 0; i < 4 && p + 1 < t.size(); i++) p++; break;
+            default: out += t[p];
+            }
+            p++;
+        } else out += t[p++];
+    }
+    if (p < t.size() && t[p] == '"') p++;
+    return out;
+}
+
+bool jparse_val(const std::string &t, size_t &p, JVal &v)
+{
+    jskip(t, p);
+    if (p >= t.size()) return false;
+    if (t[p] == '{') {
+        v.kind = "object";
+        p++;
+        jskip(t, p);
+        if (p < t.size() && t[p] == '}') { p++; return true; }
+        for (;;) {
+            jskip(t, p);
+            if (p >= t.size() || t[p] != '"') return false;
+            std::string key = jparse_str(t, p);
+            jskip(t, p);
+            if (p >= t.size() || t[p] != ':') return false;
+            p++;
+            JVal child;
+            if (!jparse_val(t, p, child)) return false;
+            v.obj[key] = child;
+            jskip(t, p);
+            if (p < t.size() && t[p] == ',') { p++; continue; }
+            if (p < t.size() && t[p] == '}') { p++; return true; }
+            return false;
+        }
+    }
+    if (t[p] == '"') { v.kind = "string"; v.s = jparse_str(t, p); return true; }
+    if (t.compare(p, 4, "true") == 0) { v.kind = "bool"; v.b = true; p += 4; return true; }
+    if (t.compare(p, 5, "false") == 0) { v.kind = "bool"; v.b = false; p += 5; return true; }
+    if (t.compare(p, 4, "null") == 0) { v.kind = "null"; p += 4; return true; }
+    const char *start = t.c_str() + p;
+    char *end = nullptr;
+    v.num = _strtoi64(start, &end, 10);
+    if (end == start) return false;
+    v.kind = "number";
+    p += (size_t)(end - start);
+    return true;
+}
+
+bool jparse_top(const std::string &t, JVal &v)
+{
+    size_t p = 0;
+    if (!jparse_val(t, p, v)) return false;
+    jskip(t, p);
+    return p == t.size();
+}
+
+struct SettingMeta {
+    const char *key;
+    const char *label;
+    const char *group;
+    const char *type; /* string | int | bool | enum | path */
+    const char *hint;
+    bool writable;
+    bool sensitive;
+    const char *options; /* enum JSON array, or "" */
+};
+
+struct SettingGroupMeta {
+    const char *key;
+    const char *label;
+    const char *description;
+};
+
+static const SettingGroupMeta kSettingGroups[] = {
+    {"programs", "程序与存储", "从机床下载的程序归档、缓存刷新与列表行为"},
+    {"web", "界面与统计", "Web 展示与统计分桶默认值"},
+    {"stats", "采集口径与告警", "断联判定与离线通知"},
+    {"upload", "上传安全", "高风险操作，修改需二次确认"},
+    {"system", "系统信息（只读）", "基础设施参数，需修改 config.json 并重启对应服务"},
+};
+
+static const SettingMeta kSettings[] = {
+    {"programs.download_dir", "下载存档根目录", "programs", "path", "从机床下载的程序归档根目录，自动创建 zdj/zxj 子目录", true, false, ""},
+    {"programs.auto_refresh_hours", "自动刷新周期(小时)", "programs", "int", "0 表示关闭自动刷新；刷新带随机抖动避免同时压机床", true, false, ""},
+    {"programs.refresh_jitter_min", "刷新抖动(分钟)", "programs", "int", "自动刷新在周期基础上附加 0~该值的随机延迟", true, false, ""},
+    {"programs.max_parallel_machines", "刷新并发机台数", "programs", "int", "同时刷新的机台数量上限，建议 1~4", true, false, ""},
+    {"programs.call_delay_ms", "FOCAS 调用间隔(ms)", "programs", "int", "同一机台两次目录请求间的间隔，保护机床通信", true, false, ""},
+    {"programs.page_size", "目录读取分页大小", "programs", "int", "每次 LIST_DIR 向机床请求的程序条数(10~500)", true, false, ""},
+    {"programs.list_page_size", "程序列表每页条数", "programs", "int", "Web 程序列表默认每页显示条数(10~500)", true, false, ""},
+    {"programs.default_sort", "程序列表默认排序", "programs", "enum", "comment=同机床同注释紧挨着；prog_no=按路径与程序号", true, false, "[\"comment\",\"prog_no\"]"},
+    {"programs.storage_dir", "旧缓存目录(只读)", "programs", "string", "历史下载文件仍按 files.storage_path 读取，新下载使用存档根目录", false, false, ""},
+    {"programs.db", "程序缓存库(只读)", "programs", "string", "programs.db 路径", false, false, ""},
+    {"programs.port", "程序服务端口(只读)", "programs", "int", "program_service.exe 仅监听 127.0.0.1", false, false, ""},
+    {"web.default_bucket_sec", "统计默认分桶(秒)", "web", "int", "加工/产量序列默认时间桶宽度，常用 1800(30分钟)", true, false, ""},
+    {"web.dashboard_range_hours", "总览默认时间窗(小时)", "web", "int", "总览页默认展示的最近小时数", true, false, ""},
+    {"web.port", "Web 端口(只读)", "web", "int", "webserver.exe 监听端口", false, false, ""},
+    {"web.agent_port", "Agent 端口(只读)", "web", "int", "实时状态转发目标端口", false, false, ""},
+    {"web.web_root", "前端目录(只读)", "web", "string", "web/dist 静态资源路径", false, false, ""},
+    {"stats.power_gap_max", "采样断联阈值(秒)", "stats", "int", "相邻样本间隔超过该值不计入开机与加工时间", true, false, ""},
+    {"stats.alert_url", "告警 Webhook URL", "stats", "string", "留空关闭；支持钉钉/企业微信机器人，POST {\"text\":\"...\"}", true, false, ""},
+    {"stats.alert_min", "重复告警间隔(分钟)", "stats", "int", "同一异常持续未恢复时的重复提醒间隔", true, false, ""},
+    {"stats.retention_days", "采样保留天数(只读)", "stats", "int", "由 mtc_stats 定时清理，修改需重启采集服务", false, false, ""},
+    {"programs.upload.enabled", "允许上传到机床", "upload", "bool", "默认关闭；开启后仅白名单机台可上传，务必人工确认", true, true, ""},
+    {"programs.upload.allowed_machines", "上传白名单机台", "upload", "string", "逗号分隔的机台名，如 ZXJ03,ZXJ04", true, true, ""},
+    {"programs.upload.max_program_bytes", "单程序最大字节", "upload", "int", "上传程序体积上限(字节)", true, true, ""},
+    {"agent.http_port", "Agent HTTP 端口(只读)", "system", "int", "MTConnect agent 端口", false, false, ""},
+    {"agent.shdr_base_port", "SHDR 起始端口(只读)", "system", "int", "采集器基础端口", false, false, ""},
+    {"agent.agent_dir", "Agent 目录(只读)", "system", "string", "agent 配置与 Devices.xml 路径", false, false, ""},
+    {"db.type", "数据库类型(只读)", "system", "string", "sqlite / mysql", false, false, ""},
+    {"db.path", "统计库路径(只读)", "system", "string", "stats.db 路径", false, false, ""},
+    {"log.dir", "日志目录(只读)", "system", "string", "服务日志目录", false, false, ""},
+};
+
+std::string setting_value(const std::string &key, const cfg::Config &c)
+{
+    if (key == "programs.download_dir") return "\"" + json_escape(c.programs_download_dir) + "\"";
+    if (key == "programs.auto_refresh_hours") return std::to_string(c.programs_auto_refresh_hours);
+    if (key == "programs.refresh_jitter_min") return std::to_string(c.programs_refresh_jitter_min);
+    if (key == "programs.max_parallel_machines") return std::to_string(c.programs_max_parallel);
+    if (key == "programs.call_delay_ms") return std::to_string(c.programs_call_delay_ms);
+    if (key == "programs.page_size") return std::to_string(c.programs_page_size);
+    if (key == "programs.list_page_size") return std::to_string(c.programs_list_page_size);
+    if (key == "programs.default_sort") return "\"" + json_escape(c.programs_default_sort) + "\"";
+    if (key == "programs.storage_dir") return "\"" + json_escape(c.programs_storage_dir) + "\"";
+    if (key == "programs.db") return "\"" + json_escape(c.programs_db) + "\"";
+    if (key == "programs.port") return std::to_string(c.programs_port);
+    if (key == "web.default_bucket_sec") return std::to_string(c.web_default_bucket_sec);
+    if (key == "web.dashboard_range_hours") return std::to_string(c.web_dashboard_range_hours);
+    if (key == "web.port") return std::to_string(c.web_port);
+    if (key == "web.agent_port") return std::to_string(c.web_agent_port);
+    if (key == "web.web_root") return "\"" + json_escape(c.web_root) + "\"";
+    if (key == "stats.power_gap_max") return std::to_string(c.power_gap_max);
+    if (key == "stats.alert_url") return "\"" + json_escape(c.alert_url) + "\"";
+    if (key == "stats.alert_min") return std::to_string(c.alert_min);
+    if (key == "stats.retention_days") return std::to_string(c.retention_days);
+    if (key == "programs.upload.enabled") return c.programs_upload_enabled ? "true" : "false";
+    if (key == "programs.upload.allowed_machines") return "\"" + json_escape(c.programs_upload_allowed) + "\"";
+    if (key == "programs.upload.max_program_bytes") return std::to_string(c.programs_max_program_bytes);
+    if (key == "agent.http_port") return std::to_string(c.agent_http_port);
+    if (key == "agent.shdr_base_port") return std::to_string(c.shdr_base_port);
+    if (key == "agent.agent_dir") return "\"" + json_escape(c.agent_dir) + "\"";
+    if (key == "db.type") return "\"" + json_escape(c.db_type) + "\"";
+    if (key == "db.path") return "\"" + json_escape(c.db_path) + "\"";
+    if (key == "log.dir") return "\"" + json_escape(c.log_dir) + "\"";
+    return "null";
+}
+
+std::string settings_json(const cfg::Config &c)
+{
+    std::string o = "{\"config_path\":\"" + json_escape(c.config_path) + "\",\"groups\":[";
+    for (size_t i = 0; i < sizeof(kSettingGroups) / sizeof(kSettingGroups[0]); i++) {
+        if (i) o += ",";
+        const auto &g = kSettingGroups[i];
+        o += "{\"key\":\"" + std::string(g.key) + "\",\"label\":\"" + json_escape(g.label) +
+             "\",\"description\":\"" + json_escape(g.description) + "\"}";
+    }
+    o += "],\"items\":[";
+    for (size_t i = 0; i < sizeof(kSettings) / sizeof(kSettings[0]); i++) {
+        if (i) o += ",";
+        const auto &m = kSettings[i];
+        o += "{\"key\":\"" + std::string(m.key) + "\",\"label\":\"" + json_escape(m.label) +
+             "\",\"group\":\"" + std::string(m.group) + "\",\"type\":\"" + std::string(m.type) +
+             "\",\"value\":" + setting_value(m.key, c) +
+             ",\"writable\":" + (m.writable ? "true" : "false") +
+             ",\"sensitive\":" + (m.sensitive ? "true" : "false") +
+             ",\"hint\":\"" + json_escape(m.hint) + "\"";
+        if (m.options && *m.options) o += ",\"options\":" + std::string(m.options);
+        o += "}";
+    }
+    o += "]}";
+    return o;
+}
+
+bool backup_config_file(const std::string &p)
+{
+    FILE *f = fopen(p.c_str(), "rb");
+    if (!f) return false;
+    std::string buf;
+    char tmp[4096];
+    size_t n;
+    while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0) buf.append(tmp, n);
+    fclose(f);
+    FILE *o = fopen((p + ".bak").c_str(), "wb");
+    if (!o) return false;
+    bool ok = buf.empty() || fwrite(buf.data(), 1, buf.size(), o) == buf.size();
+    fclose(o);
+    return ok;
+}
+
+const SettingMeta *find_setting(const std::string &key)
+{
+    for (size_t i = 0; i < sizeof(kSettings) / sizeof(kSettings[0]); i++)
+        if (key == kSettings[i].key) return &kSettings[i];
+    return nullptr;
+}
+
+int int_range(const std::string &key)
+{
+    if (key == "programs.auto_refresh_hours") return 720;
+    if (key == "programs.refresh_jitter_min") return 240;
+    if (key == "programs.max_parallel_machines") return 16;
+    if (key == "programs.call_delay_ms") return 5000;
+    if (key == "programs.page_size" || key == "programs.list_page_size") return 500;
+    if (key == "web.default_bucket_sec") return 86400;
+    if (key == "web.dashboard_range_hours") return 720;
+    if (key == "stats.power_gap_max") return 3600;
+    if (key == "stats.alert_min") return 1440;
+    if (key == "programs.upload.max_program_bytes") return 268435456;
+    return 100000000;
+}
+
+bool validate_setting_value(const SettingMeta &m, const JVal &v, std::string &literal, std::string &err)
+{
+    std::string key = m.key;
+    if (m.type == "int") {
+        if (v.kind != "number") { err = key + " requires an integer"; return false; }
+        int lo = (key == "programs.page_size" || key == "programs.list_page_size" ||
+                  key == "web.default_bucket_sec" || key == "stats.power_gap_max" ||
+                  key == "stats.alert_min" || key == "programs.upload.max_program_bytes") ? 1 : 0;
+        if (key == "programs.max_parallel_machines") lo = 1;
+        if (v.num < lo || v.num > int_range(key)) { err = key + " out of range"; return false; }
+        literal = std::to_string(v.num);
+        return true;
+    }
+    if (m.type == "bool") {
+        if (v.kind != "bool") { err = key + " requires a boolean"; return false; }
+        literal = v.b ? "true" : "false";
+        return true;
+    }
+    if (v.kind != "string") { err = key + " requires a string"; return false; }
+    if (m.type == "enum") {
+        if (key == "programs.default_sort" && v.s != "comment" && v.s != "prog_no") {
+            err = "default_sort must be comment or prog_no"; return false;
+        }
+    }
+    if (m.type == "path") {
+        if (v.s.empty() || v.s.find("..") != std::string::npos) {
+            err = "invalid download directory"; return false;
+        }
+        for (unsigned char ch : v.s) if (ch < 0x20) { err = "invalid character in path"; return false; }
+    }
+    literal = "\"" + json_escape(v.s) + "\"";
+    return true;
+}
+
+void handle_settings(Response &r, const std::string &method, const std::string &body)
+{
+    std::lock_guard<std::mutex> lk(g_settings_mu);
+    cfg::Config c;
+    std::string err;
+    cfg::load(c, "", &err);
+    std::string path = c.config_path.empty() ? "config.json" : c.config_path;
+    if (!err.empty()) { r.send_error(500, err); return; }
+
+    if (method == "GET") {
+        r.send_json(200, settings_json(c));
+        return;
+    }
+    if (method != "POST") { r.send_error(405, "method not allowed"); return; }
+
+    JVal root;
+    if (!jparse_top(body, root) || root.kind != "object" ||
+        !root.obj.count("values") || root.obj["values"].kind != "object") {
+        r.send_error(400, "invalid JSON body: {\"values\":{...}}");
+        return;
+    }
+    bool confirm_sensitive = root.obj.count("confirm_sensitive") && root.obj["confirm_sensitive"].kind == "bool" &&
+                             root.obj["confirm_sensitive"].b;
+    std::map<std::string, std::string> updates;
+    bool need_sensitive = false;
+    for (const auto &kv : root.obj["values"].obj) {
+        const SettingMeta *m = find_setting(kv.first);
+        if (!m || !m->writable) { r.send_error(400, "setting not writable: " + kv.first); return; }
+        if (m->sensitive) need_sensitive = true;
+        std::string literal;
+        if (!validate_setting_value(*m, kv.second, literal, err)) { r.send_error(400, err); return; }
+        updates[kv.first] = literal;
+    }
+    if (updates.empty()) { r.send_error(400, "no settings to update"); return; }
+    if (need_sensitive && !confirm_sensitive) {
+        r.send_error(400, "sensitive settings require confirm_sensitive: true");
+        return;
+    }
+    if (!backup_config_file(path)) { r.send_error(500, "cannot backup config file"); return; }
+    if (!cfg::update_values(path, updates, &err)) { r.send_error(500, err); return; }
+
+    cfg::Config nc;
+    std::string nerr;
+    cfg::load(nc, "", &nerr);
+    if (!nerr.empty()) { r.send_error(500, nerr); return; }
+    g_power_gap_max.store(nc.power_gap_max);
+    g_default_bucket_sec.store(nc.web_default_bucket_sec);
+    r.send_json(200, settings_json(nc));
+}
+
 void handle_request(SOCKET c, const ServerConfig &cfg,
                     const std::string &method, const std::string &path,
-                    const std::string &query)
+                    const std::string &query, const std::string &body = "")
 {
     Response r;
     r.c = c;
@@ -952,6 +1329,14 @@ void handle_request(SOCKET c, const ServerConfig &cfg,
 
     if (method == "OPTIONS") {
         r.send_head(204, "text/plain", 0);
+        return;
+    }
+    if (path.compare(0, 14, "/api/programs/") == 0 || path == "/api/programs") {
+        proxy_programs(r, cfg, method, path, query, body);
+        return;
+    }
+    if (path == "/api/settings") {
+        handle_settings(r, method, body);
         return;
     }
     if (method != "GET") {
@@ -1061,7 +1446,7 @@ void handle_request(SOCKET c, const ServerConfig &cfg,
     if (path.compare(0, 11, "/api/stats/") == 0) {
         long long from = q.get_ll("from", (long long)time(nullptr) - 86400);
         long long to = q.get_ll("to", (long long)time(nullptr));
-        int bucket = q.get_int("bucket", g_default_bucket_sec);
+        int bucket = q.get_int("bucket", g_default_bucket_sec.load());
         std::string machine;
         if (const std::string *v = q.get("machine")) machine = *v;
         bool all = (machine == "ALL");          /* machine=ALL -> 全厂汇总 */
@@ -1129,13 +1514,20 @@ DWORD WINAPI client_thread(LPVOID lp)
 {
     ThreadArg *arg = (ThreadArg *)lp;
     SOCKET c = arg->c;
-    char req[MAX_HTTP];
-    int n = recv(c, req, sizeof(req) - 1, 0);
-    if (n > 0) {
-        req[n] = '\0';
-        std::string line(req);
-        size_t nl = line.find("\r\n");
-        if (nl != std::string::npos) line = line.substr(0, nl);
+    std::string req;
+    char buf[8192];
+    size_t hdr_end = std::string::npos;
+    while (req.size() < 16 * 1024 * 1024) {
+        int n = recv(c, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        req.append(buf, n);
+        hdr_end = req.find("\r\n\r\n");
+        if (hdr_end != std::string::npos) break;
+    }
+    if (hdr_end != std::string::npos) {
+        std::string head = req.substr(0, hdr_end);
+        size_t nl = head.find("\r\n");
+        std::string line = nl == std::string::npos ? head : head.substr(0, nl);
 
         std::string method, target;
         std::string path, query;
@@ -1151,7 +1543,20 @@ DWORD WINAPI client_thread(LPVOID lp)
             }
             path = url_decode(target);
         }
-        handle_request(c, arg->cfg, method, path, query);
+        size_t clen = 0;
+        std::string lower = head;
+        for (auto &ch : lower) ch = (char)tolower((unsigned char)ch);
+        size_t cp = lower.find("content-length:");
+        if (cp != std::string::npos) clen = (size_t)_atoi64(head.c_str() + cp + 15);
+        if (clen > 16 * 1024 * 1024) clen = 0;
+        std::string body = req.substr(hdr_end + 4);
+        while (body.size() < clen) {
+            int n = recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            body.append(buf, n);
+        }
+        if (body.size() > clen) body.resize(clen);
+        handle_request(c, arg->cfg, method, path, query, body);
     }
     closesocket(c);
     delete arg;
@@ -1179,6 +1584,7 @@ int main(int argc, char *argv[])
     cfg.dbcfg.password = c.db_password;
     cfg.dbcfg.database = c.db_database;
     cfg.agent_port = c.web_agent_port;
+    cfg.program_port = c.programs_port;
     cfg.web_root = c.web_root;
     g_max_rows = c.web_max_rows;
     g_power_gap_max = c.power_gap_max;

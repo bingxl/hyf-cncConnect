@@ -37,6 +37,80 @@
 #define CNC_MAX_PROGRAMS 100
 #endif
 #include "minIni.h"
+#include <vector>
+#include <set>
+#include <string>
+
+namespace {
+std::string hex_encode(const std::string &in)
+{
+  static const char *h = "0123456789abcdef";
+  std::string out;
+  out.reserve(in.size() * 2);
+  for (unsigned char c : in) { out.push_back(h[c >> 4]); out.push_back(h[c & 15]); }
+  return out;
+}
+bool hex_decode(const std::string &in, std::string &out)
+{
+  if (in.size() % 2) return false;
+  out.clear(); out.reserve(in.size() / 2);
+  auto v = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i < in.size(); i += 2) {
+    int a = v(in[i]), b = v(in[i + 1]);
+    if (a < 0 || b < 0) return false;
+    out.push_back((char)((a << 4) | b));
+  }
+  return true;
+}
+std::vector<std::string> split_pipe(const std::string &s)
+{
+  std::vector<std::string> v;
+  size_t p = 0;
+  while (true) {
+    size_t q = s.find('|', p);
+    v.push_back(s.substr(p, q == std::string::npos ? std::string::npos : q - p));
+    if (q == std::string::npos) break;
+    p = q + 1;
+  }
+  return v;
+}
+/* Human-readable FOCAS return code for logs and upload errors. */
+std::string focas_ret(short ret)
+{
+  std::string name;
+  switch (ret) {
+  case EW_OK: name = "EW_OK"; break;
+  case EW_BUSY: name = "EW_BUSY"; break;
+  case EW_RESET: name = "EW_RESET"; break;
+  case EW_FUNC: name = "EW_FUNC"; break;
+  case EW_LENGTH: name = "EW_LENGTH"; break;
+  case EW_NUMBER: name = "EW_NUMBER"; break;
+  case EW_ATTRIB: name = "EW_ATTRIB"; break;
+  case EW_DATA: name = "EW_DATA(program exists/invalid data)"; break;
+  case EW_NOOPT: name = "EW_NOOPT"; break;
+  case EW_PROT: name = "EW_PROT(write protect)"; break;
+  case EW_OVRFLOW: name = "EW_OVRFLOW(memory full)"; break;
+  case EW_PARAM: name = "EW_PARAM"; break;
+  case EW_BUFFER: name = "EW_BUFFER"; break;
+  case EW_PATH: name = "EW_PATH"; break;
+  case EW_MODE: name = "EW_MODE(cnc mode)"; break;
+  case EW_REJECT: name = "EW_REJECT"; break;
+  case EW_DTSRVR: name = "EW_DTSRVR"; break;
+  case EW_ALARM: name = "EW_ALARM"; break;
+  case EW_STOP: name = "EW_STOP"; break;
+  case EW_PASSWD: name = "EW_PASSWD"; break;
+  case EW_PROTOCOL: name = "EW_PROTOCOL"; break;
+  case EW_SOCKET: name = "EW_SOCKET"; break;
+  default: name = "EW_UNKNOWN"; break;
+  }
+  return name + "(ret=" + std::to_string((int)ret) + ")";
+}
+} // namespace
 
 FanucAdapter::FanucAdapter(int aPort, int aScanDelay) : 
   Adapter(aPort, aScanDelay), 
@@ -83,6 +157,8 @@ FanucAdapter::FanucAdapter(int aPort, int aScanDelay) :
   mAxisCount = mSpindleCount = mMacroSampleCount = mPMCCount =
                mMacroPathCount = 0;
   mXPathIndex = mYPathIndex = mZPathIndex = -1;
+  mProgListen = (intptr_t)INVALID_SOCKET;
+  mProgInit = false;
   mAvail.unavailable();
 }
 
@@ -105,6 +181,7 @@ FanucAdapter::~FanucAdapter()
     delete mSpindleLoad[i];
   }
   
+  closeProgramControl();
   disconnect();
 }
 
@@ -123,12 +200,303 @@ void FanucAdapter::initialize(int aArgc, const char *aArgv[])
 
 void FanucAdapter::start()
 {
+  initProgramControl();
   startServer();
 }
 
 void FanucAdapter::stop()
 {
+  closeProgramControl();
   stopServer();
+}
+
+void FanucAdapter::initProgramControl()
+{
+  if (mProgInit) return;
+  /* startServer() (which constructs Server and calls WSAStartup) has not run yet. */
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    printf("[program] WSAStartup failed\n");
+    return;
+  }
+  SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s == INVALID_SOCKET) { printf("[program] control socket failed\n"); return; }
+  sockaddr_in a = {};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = htons((u_short)(mPort + 1000));
+  if (bind(s, (sockaddr *)&a, sizeof(a)) != 0 || listen(s, 4) != 0) {
+    printf("[program] control bind 127.0.0.1:%d failed (%d)\n", mPort + 1000, WSAGetLastError());
+    closesocket(s);
+    return;
+  }
+  u_long nb = 1;
+  ioctlsocket(s, FIONBIO, &nb);
+  mProgListen = (intptr_t)s;
+  mProgInit = true;
+  printf("[program] control listening on 127.0.0.1:%d\n", mPort + 1000);
+}
+
+void FanucAdapter::closeProgramControl()
+{
+  if (mProgInit && mProgListen != (intptr_t)INVALID_SOCKET) {
+    closesocket((SOCKET)mProgListen);
+  }
+  mProgListen = (intptr_t)INVALID_SOCKET;
+  mProgInit = false;
+}
+
+void FanucAdapter::pollBackground()
+{
+  if (!mProgInit) return;
+  for (;;) {
+    SOCKET c = accept((SOCKET)mProgListen, nullptr, nullptr);
+    if (c == INVALID_SOCKET) break;
+    DWORD tv = 1000;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    std::string req;
+    char buf[4096];
+    while (req.size() < 8 * 1024 * 1024) {
+      int n = recv(c, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      req.append(buf, n);
+      if (req.find('\n') != std::string::npos) break;
+    }
+    size_t nl = req.find('\n');
+    if (nl != std::string::npos) req.resize(nl);
+    if (!req.empty() && req.back() == '\r') req.pop_back();
+    std::string resp = handleProgramCommand(req);
+    resp.push_back('\n');
+    size_t off = 0;
+    while (off < resp.size()) {
+      int n = send(c, resp.data() + off, (int)std::min<size_t>(resp.size() - off, 65536), 0);
+      if (n <= 0) break;
+      off += (size_t)n;
+    }
+    shutdown(c, SD_SEND);
+    closesocket(c);
+  }
+}
+
+std::string FanucAdapter::handleProgramCommand(const std::string &line)
+{
+  if (!mConnected) return "ERR|OFFLINE|machine not connected";
+  std::vector<std::string> f = split_pipe(line);
+  if (f.empty()) return "ERR|BAD|empty";
+  const std::string &cmd = f[0];
+
+  short cur = 0, paths = 0;
+  if (cnc_getpath(mFlibhndl, &cur, &paths) != EW_OK)
+    return "ERR|PATH|cnc_getpath failed";
+  if (cmd == "PING") return "OK|PONG";
+  if (cmd == "STATUS") {
+    ODBST st;
+    memset(&st, 0, sizeof(st));
+    if (cnc_statinfo(mFlibhndl, &st) != EW_OK) return "ERR|FOCAS|cnc_statinfo failed";
+    long curprog = 0;
+    ODBPRO pro;
+    memset(&pro, 0, sizeof(pro));
+    if (cnc_rdprgnum(mFlibhndl, &pro) == EW_OK) curprog = pro.data;
+    int alarm = 0;
+    ODBALM alm;
+    memset(&alm, 0, sizeof(alm));
+    if (cnc_alarm(mFlibhndl, &alm) == EW_OK) alarm = alm.data ? 1 : 0;
+    char b[160];
+    _snprintf(b, sizeof(b), "OK|%d|%d|%d|%ld|%d",
+              (int)st.run, (int)st.aut, (int)st.emergency, curprog, alarm);
+    return b;
+  }
+  if (cmd == "LIST_PATHS") {
+    char b[64];
+    _snprintf(b, sizeof(b), "OK|%d|%d", (int)cur + 1, (int)paths);
+    return b;
+  }
+
+  if (f.size() < 3) return "ERR|BAD|missing path";
+  int path = atoi(f[1].c_str());
+  if (path < 1 || path > paths) return "ERR|PATH|invalid path";
+  if (cnc_setpath(mFlibhndl, (short)(path - 1)) != EW_OK)
+    return "ERR|PATH|cnc_setpath failed";
+
+  std::string out;
+  auto restore = [&]() -> bool {
+    if (cnc_setpath(mFlibhndl, cur) == EW_OK) return true;
+    printf("[program] restore path failed; marking connection unavailable\n");
+    disconnect();
+    return false;
+  };
+  /* Probe directory for a program number (used to distinguish not-found). */
+  auto dir_has_prog = [&](long prog) -> int {
+    long top = prog;
+    PRGDIR3 d[4];
+    memset(d, 0, sizeof(d));
+    short cnt = 4;
+    short r = cnc_rdprogdir3(mFlibhndl, 2, &top, &cnt, d);
+    if (r == EW_OK) {
+      for (short i = 0; i < cnt && i < 4; i++)
+        if (d[i].number == prog) return 1;
+      return 0;
+    }
+    return -1;
+  };
+
+  if (cmd == "LIST_DIR") {
+    long start = f.size() > 2 ? atol(f[2].c_str()) : 0;
+    int want = f.size() > 3 ? atoi(f[3].c_str()) : 100;
+    if (want <= 0 || want > 100) want = 100;
+    std::vector<std::string> rows;
+    long next_top = 0;
+    bool more = false;
+    long top = start;
+    PRGDIR3 dir[100];
+    memset(dir, 0, sizeof(dir));
+    short count = (short)want;
+    short ret = cnc_rdprogdir3(mFlibhndl, 2, &top, &count, dir);
+    if (ret == EW_BUSY) { Sleep(50); top = start; count = (short)want; memset(dir, 0, sizeof(dir));
+      ret = cnc_rdprogdir3(mFlibhndl, 2, &top, &count, dir); }
+    if (ret == EW_OK) {
+      if (count > want) count = (short)want;
+      for (short i = 0; i < count; i++) {
+        char num[32], len[32];
+        _snprintf(num, sizeof(num), "%ld", dir[i].number);
+        _snprintf(len, sizeof(len), "%ld", dir[i].length);
+        std::string cmt(dir[i].comment, strnlen(dir[i].comment, sizeof(dir[i].comment)));
+        rows.push_back(std::string(num) + ":" + len + ":" + hex_encode(cmt));
+      }
+      if (count >= want && count > 0) {
+        next_top = dir[count - 1].number + 1;
+        more = next_top > start;
+      }
+    } else {
+      /* Old controllers: cnc_rdprogdir2 uses a 16-bit start index. */
+      PRGDIR2 dir2[100];
+      memset(dir2, 0, sizeof(dir2));
+      short top2 = (short)start;
+      short count2 = (short)want;
+      short ret2 = cnc_rdprogdir2(mFlibhndl, 2, &top2, &count2, dir2);
+      if (ret2 == EW_BUSY) { Sleep(50); top2 = (short)start; count2 = (short)want;
+        memset(dir2, 0, sizeof(dir2));
+        ret2 = cnc_rdprogdir2(mFlibhndl, 2, &top2, &count2, dir2); }
+      if (ret2 != EW_OK) {
+        restore();
+        return "ERR|FOCAS|cnc_rdprogdir failed";
+      }
+      if (count2 > want) count2 = (short)want;
+      for (short i = 0; i < count2; i++) {
+        char num[32], len[32];
+        _snprintf(num, sizeof(num), "%ld", (long)dir2[i].number);
+        _snprintf(len, sizeof(len), "%ld", dir2[i].length);
+        std::string cmt(dir2[i].comment, strnlen(dir2[i].comment, sizeof(dir2[i].comment)));
+        rows.push_back(std::string(num) + ":" + len + ":" + hex_encode(cmt));
+      }
+      if (count2 >= want && count2 > 0) {
+        next_top = start + count2;
+        more = true;
+      }
+    }
+    if (!restore()) return "ERR|PATH|restore path failed";
+    out = "OK|" + std::to_string(rows.size()) + "|" +
+          std::to_string(more ? next_top : 0) + "|" +
+          std::to_string(more ? 1 : 0) + "|";
+    for (size_t i = 0; i < rows.size(); i++) {
+      if (i) out.push_back(';');
+      out += rows[i];
+    }
+    return out;
+  }
+
+  if (cmd == "READ") {
+    long prog = atol(f[2].c_str());
+    if (prog <= 0 || prog > 32767) { restore(); return "ERR|BAD|program number out of range"; }
+    short ret = cnc_upstart(mFlibhndl, (short)prog);
+    if (ret == EW_BUSY) { Sleep(50); ret = cnc_upstart(mFlibhndl, (short)prog); }
+    if (ret != EW_OK) {
+      int exists = dir_has_prog(prog);
+      restore();
+      if (exists == 0) return "ERR|NOTFOUND|program O" + std::to_string(prog) + " not found";
+      return "ERR|FOCAS|cnc_upstart failed";
+    }
+    std::string data;
+    int empty = 0;
+    for (;;) {
+      ODBUP up;
+      memset(&up, 0, sizeof(up));
+      unsigned short len = sizeof(up.data);
+      ret = cnc_upload(mFlibhndl, &up, &len);
+      if (ret == EW_RESET) break;
+      if (ret != EW_OK) {
+        cnc_upend(mFlibhndl);
+        restore();
+        return "ERR|FOCAS|cnc_upload failed";
+      }
+      if (len == 0) { if (++empty > 3) break; continue; }
+      empty = 0;
+      if (len > sizeof(up.data)) len = sizeof(up.data);
+      data.append(up.data, len);
+      if (data.size() > 8 * 1024 * 1024) break;
+    }
+    cnc_upend(mFlibhndl);
+    if (!restore()) return "ERR|PATH|restore path failed";
+    return "OK|" + hex_encode(data);
+  }
+
+  if (cmd == "WRITE") {
+    if (f.size() < 4) { restore(); return "ERR|BAD|missing data"; }
+    long prog = atol(f[2].c_str());
+    if (prog <= 0 || prog > 32767) { restore(); return "ERR|BAD|program number out of range"; }
+    std::string data;
+    if (!hex_decode(f[3], data)) { restore(); return "ERR|BAD|bad hex"; }
+    if (data.empty() || data.size() > 8 * 1024 * 1024) { restore(); return "ERR|BAD|bad size"; }
+    /* FOCAS rejects an existing program number at cnc_dwnend (EW_DATA).
+       The caller has already backed the old program up before sending WRITE. */
+    int exists = dir_has_prog(prog);
+    if (exists < 0) { restore(); return "ERR|FOCAS|cannot check existing program before write"; }
+    if (exists == 1) {
+      short dr = cnc_delete(mFlibhndl, (short)prog);
+      if (dr == EW_BUSY) { Sleep(50); dr = cnc_delete(mFlibhndl, (short)prog); }
+      printf("[program] WRITE prog=%ld delete existing program -> %s\n", prog, focas_ret(dr).c_str());
+      fflush(stdout);
+      if (dr != EW_OK) {
+        restore();
+        return "ERR|FOCAS|delete existing program failed: " + focas_ret(dr);
+      }
+    }
+    short ret = cnc_dwnstart(mFlibhndl);
+    if (ret == EW_BUSY) { Sleep(50); ret = cnc_dwnstart(mFlibhndl); }
+    if (ret != EW_OK) {
+      printf("[program] WRITE prog=%ld size=%u dwnstart -> %s\n", prog, (unsigned)data.size(), focas_ret(ret).c_str());
+      fflush(stdout);
+      restore();
+      return "ERR|FOCAS|cnc_dwnstart failed: " + focas_ret(ret);
+    }
+    size_t off = 0;
+    short send_ret = EW_OK;
+    while (off < data.size()) {
+      short chunk = (short)((data.size() - off > 256) ? 256 : (data.size() - off));
+      ret = cnc_download(mFlibhndl, &data[off], chunk);
+      if (ret == EW_BUSY) { Sleep(50); ret = cnc_download(mFlibhndl, &data[off], chunk); }
+      if (ret == EW_RESET) { send_ret = ret; break; }
+      /* cnc_download reports delayed errors; cnc_dwnend returns the final result. */
+      if (ret != EW_OK && send_ret == EW_OK) send_ret = ret;
+      off += (size_t)chunk;
+    }
+    short end_ret = cnc_dwnend(mFlibhndl);
+    for (int i = 0; end_ret == EW_BUSY && i < 5; i++) { Sleep(100); end_ret = cnc_dwnend(mFlibhndl); }
+    printf("[program] WRITE prog=%ld size=%u download=%s dwnend=%s\n",
+           prog, (unsigned)data.size(), focas_ret(send_ret).c_str(), focas_ret(end_ret).c_str());
+    fflush(stdout);
+    if (end_ret != EW_OK) {
+      restore();
+      std::string e = "cnc_dwnend failed: " + focas_ret(end_ret);
+      if (send_ret != EW_OK) e += " [download: " + focas_ret(send_ret) + "]";
+      return "ERR|UNKNOWN|" + e;
+    }
+    if (!restore()) return "ERR|PATH|restore path failed";
+    return "OK|" + std::to_string(data.size());
+  }
+
+  restore();
+  return "ERR|BAD|unknown command";
 }
 
 void FanucAdapter::gatherDeviceData()

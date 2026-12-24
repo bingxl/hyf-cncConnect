@@ -15,3 +15,11 @@ stats.db-wal
 stats.db-shm
 stats_*.db-wal
 stats_*.db-shm
+# programs service runtime data
+programs.db
+programs.db-wal
+programs.db-shm
+data/
+# local backups and workspace memory
+config.json.bak
+.workbuddy/

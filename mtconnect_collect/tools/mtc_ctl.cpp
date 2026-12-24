@@ -160,7 +160,7 @@ std::string join_path(const std::string &a, const std::string &b)
 static const wchar_t *kServiceNames[] = {
     L"agent.exe", L"fanuc_adapter.exe", L"mazak_adapter.exe",
     L"cnc_sim.exe", L"cnc_sim_ctl.exe", L"shdr_sim.exe", L"mazak_sim.exe",
-    L"mtc_stats.exe", L"webserver.exe"
+    L"mtc_stats.exe", L"webserver.exe", L"program_service.exe"
 };
 
 bool is_service_name(const std::wstring &name)
@@ -290,10 +290,15 @@ bool spawn_proc(const std::string &exe, const std::vector<std::string> &args,
     }
 
     HANDLE hLog = INVALID_HANDLE_VALUE;
-    if (!logFile.empty())
+    if (!logFile.empty()) {
+        SECURITY_ATTRIBUTES sa;
+        ZeroMemory(&sa, sizeof(sa));
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
         hLog = CreateFileW(utf8_to_wide(logFile).c_str(), FILE_APPEND_DATA,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
 
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
@@ -624,6 +629,10 @@ int cmd_start(const Options &raw, bool simAll)
                    join_path(logDir, "stats_poll.log"), o.visible, nullptr);
     }
     if (!o.noWeb) {
+        printf("  starting program service ...\n");
+        spawn_proc(join_path(binDir, "program_service.exe"),
+                   { "--root", o.root },
+                   o.root, join_path(logDir, "program_service.log"), o.visible, nullptr);
         printf("  starting web server (http://127.0.0.1:%d) ...\n", o.webPort);
         spawn_proc(join_path(binDir, "webserver.exe"),
                    { std::to_string(o.webPort), o.db, std::to_string(o.httpPort),
@@ -659,7 +668,7 @@ int cmd_status(const Options &raw)
     static const wchar_t *kOrder[] = {
         L"agent.exe", L"fanuc_adapter.exe", L"mazak_adapter.exe",
         L"cnc_sim.exe", L"shdr_sim.exe", L"mazak_sim.exe",
-        L"mtc_stats.exe", L"webserver.exe"
+        L"mtc_stats.exe", L"program_service.exe", L"webserver.exe"
     };
     for (auto *name : kOrder) {
         auto it = running.find(name);

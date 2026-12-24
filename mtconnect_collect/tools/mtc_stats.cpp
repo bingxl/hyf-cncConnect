@@ -40,6 +40,7 @@
 
 #include "db/db.hpp"
 #include "db/stats_db.hpp"
+#include "db/shard_migrate.hpp"
 #include "config.hpp"
 
 #pragma comment(lib, "winhttp.lib")
@@ -1088,6 +1089,8 @@ int main(int argc, char *argv[])
         printf("      (default last 24h, 30min buckets)\n");
         printf("  %s prune [db] [retention_days]\n", argv[0]);
         printf("      delete samples older than retention_days (default stats.db, 90d)\n");
+        printf("  %s migrate-shards [db] [--dry-run|--verify-only]\n", argv[0]);
+        printf("      explicit verified migration of legacy samples to shift-month DBs\n");
         return 1;
     }
 
@@ -1128,6 +1131,17 @@ int main(int argc, char *argv[])
         std::string db = argc > 2 ? argv[2] : c.db_path;
         long long days = argc > 3 ? _atoi64(argv[3]) : c.retention_days;
         return cmd_prune(db, days);
+    }
+
+    if (strcmp(argv[1], "migrate-shards") == 0) {
+        db::ShardMigrateOptions opt;
+        opt.db_path = c.db_path;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--dry-run") == 0) opt.dry_run = true;
+            else if (strcmp(argv[i], "--verify-only") == 0) opt.verify_only = true;
+            else opt.db_path = argv[i];
+        }
+        return db::migrate_shards(opt);
     }
 
     printf("unknown command '%s'\n", argv[1]);

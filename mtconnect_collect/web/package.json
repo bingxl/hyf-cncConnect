@@ -6,7 +6,7 @@
   "description": "MTConnect 机床数据监控前端（Vite + React + TypeScript + Ant Design + ECharts）",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && python fix-dist.py",
     "preview": "vite preview",
     "lint": "oxlint ."
   },

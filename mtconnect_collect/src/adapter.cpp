@@ -98,6 +98,8 @@ void Adapter::startServer()
   /* Process untill stopped */
   while (mRunning) 
   {
+    pollBackground();
+
     /* Check if we have any new clients */
     Client **clients = mServer->connectToClients();
     if (clients != 0)

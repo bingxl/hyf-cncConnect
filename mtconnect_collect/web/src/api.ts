@@ -152,3 +152,207 @@ export function apiShifts(from: number, to: number, machine: string) {
     `/stats/shifts?from=${from}&to=${to}&machine=${encodeURIComponent(machine)}`,
   )
 }
+
+/* ---------------- program management ---------------- */
+
+export interface ProgramMachine {
+  name: string
+  paths: number
+  current_path: number
+  last_success_ts: number
+  last_attempt_ts: number
+  last_error: string
+  upload_enabled: boolean
+  upload_allowed: boolean
+  path_labels: string[]
+}
+
+export interface ProgramItem {
+  machine: string
+  path: number
+  path_label: string
+  prog_no: number
+  comment: string
+  size: number
+  last_seen_ts: number
+}
+
+export interface ProgramJob {
+  id: number
+  type: string
+  state: string
+  progress: string
+  error: string
+  created_ts: number
+  started_ts: number
+  finished_ts: number
+}
+
+export interface ProgramCachedFile {
+  id: number
+  machine: string
+  path_no: number
+  path_label: string
+  prog_no: number
+  name: string
+  size: number
+  sha256: string
+  fetched_ts: number
+  exists: boolean
+}
+
+export interface ProgramUploadPrepareResult {
+  token: string
+  sha256: string
+  size: number
+  machine: string
+  path: number
+  prog_no: number
+  target_exists: boolean
+  overwrite_required: boolean
+  target_sha256: string
+}
+
+export interface ProgramAuditItem {
+  ts: number
+  actor: string
+  action: string
+  machine: string
+  path: number
+  prog_no: number
+  before_sha: string
+  after_sha: string
+  result: string
+  detail: string
+}
+
+async function post<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(BASE + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) {
+    const text = await res.text()
+    let msg = text || `HTTP ${res.status}`
+    try {
+      const j = JSON.parse(text) as { error?: string }
+      if (j.error) msg = j.error
+    } catch {
+      /* keep raw text */
+    }
+    throw new Error(msg)
+  }
+  return res.json() as Promise<T>
+}
+
+export function apiProgramMachines() {
+  return get<{ machines: ProgramMachine[] }>('/programs/machines')
+}
+
+export function apiProgramSearch(params: {
+  q?: string
+  machine?: string
+  path?: number
+  category?: string
+  axis?: string
+  sort?: string
+  page?: number
+  page_size?: number
+}) {
+  const sp = new URLSearchParams()
+  if (params.q) sp.set('q', params.q)
+  if (params.machine) sp.set('machine', params.machine)
+  if (params.path) sp.set('path', String(params.path))
+  if (params.category) sp.set('category', params.category)
+  if (params.axis) sp.set('axis', params.axis)
+  if (params.sort) sp.set('sort', params.sort)
+  if (params.page) sp.set('page', String(params.page))
+  if (params.page_size) sp.set('page_size', String(params.page_size))
+  return get<{ total: number; page: number; page_size: number; items: ProgramItem[] }>(
+    `/programs?${sp.toString()}`,
+  )
+}
+
+/* ---------------- settings ---------------- */
+
+export interface SettingItem {
+  key: string
+  label: string
+  group: string
+  type: 'string' | 'int' | 'bool' | 'enum' | 'path'
+  value: string | number | boolean
+  writable: boolean
+  sensitive: boolean
+  hint: string
+  options?: string[]
+}
+
+export interface SettingGroup {
+  key: string
+  label: string
+  description: string
+}
+
+export interface SettingsResponse {
+  config_path: string
+  groups: SettingGroup[]
+  items: SettingItem[]
+}
+
+export function apiSettings() {
+  return get<SettingsResponse>('/settings')
+}
+
+export function apiSaveSettings(values: Record<string, string | number | boolean>, confirmSensitive = false) {
+  return post<SettingsResponse>('/settings', { values, confirm_sensitive: confirmSensitive })
+}
+
+export function apiProgramRefresh(scope: 'all' | 'machine', machine?: string) {
+  return post<{ job_id: number; reused?: boolean }>('/programs/refresh', {
+    scope,
+    machine: machine ?? '',
+  })
+}
+
+export function apiProgramJob(id: number) {
+  return get<ProgramJob>(`/programs/jobs/${id}`)
+}
+
+export function apiProgramDownload(machine: string, path: number, prog_no: number) {
+  return post<{ job_id: number }>('/programs/download', { machine, path, prog_no })
+}
+
+/** 在服务器上打开下载文件所在文件夹（资源管理器定位到该文件） */
+export function apiProgramReveal(fileId: number) {
+  return post<{ file_id: number; folder: string; path: string }>('/programs/reveal', {
+    file_id: fileId,
+  })
+}
+
+export function apiProgramCachedFiles() {
+  return get<{ items: ProgramCachedFile[] }>('/programs/cached')
+}
+
+export function apiProgramUploadPrepare(payload: {
+  machine: string
+  path: number
+  prog_no: number
+  content_hex?: string
+  file_id?: number
+}) {
+  return post<ProgramUploadPrepareResult>('/programs/upload/prepare', payload)
+}
+
+export function apiProgramUploadConfirm(payload: {
+  token: string
+  confirm: string
+  overwrite?: boolean
+  actor?: string
+}) {
+  return post<{ job_id: number }>('/programs/upload/confirm', payload)
+}
+
+export function apiProgramAudit() {
+  return get<{ items: ProgramAuditItem[] }>('/programs/audit')
+}
